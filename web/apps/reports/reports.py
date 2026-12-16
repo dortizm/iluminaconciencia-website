@@ -17,47 +17,160 @@ import os
 import pytz
 import logging
 import json
+import ssl
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 
 class ReportsProcessing:
 
-    def send_observation_time_report(self,data):
+
+    def send_observation_time_report(self, data):
+
+        # Construcción de la tabla HTML
         html_table = data.to_html(index=False)
         soup = BeautifulSoup(html_table, 'html.parser')
         table = soup.find('table')
-        table['style'] = 'border: 1px solid black; border-collapse: collapse;'
-        for th in table.find_all('th'):
-            th['style'] = 'text-align: left; border: 1px solid black; padding: 8px; background-color: #f2f2f2;'
-        for td in table.find_all('td'):
-            td['style'] = 'text-align: left; border: 1px solid black; padding: 8px;'
-        html_table = str(soup)
-        html_body = f"""
-                    <html>
-                    <head></head>
-                    <body>
-                      <p>Estimados</p>
-                      <p>Este informe presenta el estado de los instrumentos TESS-W del proyecto, cubriendo un período de 7 días hasta la fecha.</p>
-                      {html_table}
-                      <p>Saludos</p>
-                    </body>
-                    </html>
-                    """
-        body_msg = MIMEText(html_body, 'html')
-        msg = MIMEMultipart('alternative')
-        msg.attach(body_msg)
-        msg['Subject'] = 'Reporte de disponibilidad de dispositivos TESS-W iluminaconciencia'
-        try:
-            server = smtplib.SMTP(self.SMTP_SERVER, self.SMTP_PORT)
-            server.ehlo()
-            server.starttls()
-            server.ehlo()
-            server.login(self.SMTP_USERNAME, self.SMTP_PASSWORD)
-            server.sendmail(self.SMTP_SENDER, self.SMTP_RECIPIENT, msg.as_string())
-            server.close()
-            print("Correo enviado con éxito!")
-        except Exception as e:
-            print("Error al enviar el correo electrónico:", e)
 
-        print(html_body)
+        table['style'] = (
+            'border: 1px solid black; '
+            'border-collapse: collapse;'
+        )
+
+        for th in table.find_all('th'):
+            th['style'] = (
+                'text-align: left; '
+                'border: 1px solid black; '
+                'padding: 8px; '
+                'background-color: #f2f2f2;'
+            )
+
+        for td in table.find_all('td'):
+            td['style'] = (
+                'text-align: left; '
+                'border: 1px solid black; '
+                'padding: 8px;'
+            )
+
+        html_table = str(soup)
+
+        html_body = f"""
+        <html>
+            <head></head>
+            <body>
+                <p>Estimados,</p>
+                <p>
+                    Este informe presenta el estado de los
+                    instrumentos TESS-W y TESS-4C del proyecto,
+                    cubriendo un período de 7 días hasta la fecha.
+                </p>
+
+                {html_table}
+
+                <p>Saludos,</p>
+                <p>Equipo IluminAConciencia</p>
+            </body>
+        </html>
+        """
+
+        # Construcción del mensaje
+        msg = EmailMessage()
+
+        msg['Subject'] = (
+            'Reporte de disponibilidad de dispositivos '
+            'TESS - IluminAConciencia'
+        )
+
+        msg['From'] = self.SMTP_SENDER
+        msg['To'] = self.SMTP_RECIPIENT
+        msg['Reply-To'] = self.SMTP_SENDER
+        msg['Date'] = formatdate(localtime=True)
+        msg['Message-ID'] = make_msgid()
+
+        msg.set_content(data.to_string(index=False))
+        msg.add_alternative(html_body, subtype='html')
+
+        context = ssl.create_default_context()
+
+        try:
+
+            print("Conectando con Amazon SES...")
+            print(f"Servidor: {self.SMTP_SERVER}")
+            print(f"Puerto: {self.SMTP_PORT}")
+            print(f"Remitente: {self.SMTP_SENDER}")
+            print(f"Destinatario: {self.SMTP_RECIPIENT}")
+
+            with smtplib.SMTP(
+                self.SMTP_SERVER,
+                int(self.SMTP_PORT),
+                timeout=30
+            ) as server:
+
+                server.ehlo()
+                server.starttls(context=context)
+                server.ehlo()
+
+                print("Conexión TLS establecida.")
+
+                server.login(
+                    self.SMTP_USERNAME,
+                    self.SMTP_PASSWORD
+                )
+
+                print("Autenticación SMTP exitosa.")
+
+                # Configurar remitente
+                code, response = server.mail(self.SMTP_SENDER)
+
+                if code != 250:
+                    raise smtplib.SMTPSenderRefused(
+                        code, response, self.SMTP_SENDER
+                    )
+
+                # Configurar destinatario
+                code, response = server.rcpt(self.SMTP_RECIPIENT)
+
+                if code not in (250, 251):
+                    raise smtplib.SMTPRecipientsRefused({
+                        self.SMTP_RECIPIENT: (code, response)
+                    })
+
+                # Enviar mensaje y capturar respuesta de SES
+                code, response = server.data(msg.as_bytes())
+
+                response = response.decode(
+                    'utf-8', errors='replace'
+                )
+
+                if code != 250:
+                    raise smtplib.SMTPDataError(code, response)
+
+                print(f"Código SMTP: {code}")
+                print(f"Respuesta Amazon SES: {response}")
+                print("Correo aceptado por Amazon SES.")
+
+                self.__log.info(
+                    "Correo aceptado por SES: %s | Destinatario: %s",
+                    response,
+                    self.SMTP_RECIPIENT
+                )
+
+                return {
+                    "success": True,
+                    "smtp_code": code,
+                    "ses_response": response,
+                    "recipient": self.SMTP_RECIPIENT
+                }
+
+        except Exception as e:
+
+            self.__log.exception(
+                "Error al enviar reporte de disponibilidad"
+            )
+
+            print(f"Error al enviar correo: {e}")
+
+            raise
+
 
     def observation_time_report(self):
         instruments = list(TessW.objects.all()) + list(Tess4C.objects.all())
@@ -67,7 +180,7 @@ class ReportsProcessing:
 
         for instrument in instruments:    
             device_type=instrument.device_type
-            if device_type==1:
+            if device_type=='1':
                 mag='mag'
             else:
                 mag='F1_mag'
