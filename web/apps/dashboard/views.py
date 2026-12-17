@@ -1,11 +1,15 @@
 # views.py
 
+import logging
+import os
 import pandas as pd
+from django.conf import settings
+from influxdb_client import InfluxDBClient
 import plotly.graph_objs as go
 import plotly.express as px
 from django.http import JsonResponse, HttpResponse
 from django.shortcuts import render
-from .models import TessW, Tess4C, LastNightTessW, LastWeekTessW, LastMonthTessW, Moon, HistoricalValuesTessW, \
+from .models import TessW, Tess4C, LastNightTessW, LastWeekTessW, LastMonthTessW, HistoricalValuesTessW, \
 LastNightTess4C, LastWeekTess4C, LastMonthTess4C, HistoricalValuesTess4C
 from django.contrib.auth.decorators import login_required
 from django.views.decorators.csrf import csrf_exempt
@@ -18,6 +22,44 @@ import json
 from rest_framework import viewsets, filters
 from rest_framework.response import Response
 from .serializers import TessWSerializer, Tess4CSerializer
+
+logger = logging.getLogger(__name__)
+
+
+def get_moon_data(first_update, last_update):
+    """Consulta el brillo lunar en InfluxDB y devuelve fechas en hora chilena."""
+    empty = pd.DataFrame({"record_time": pd.Series(dtype="datetime64[ns, America/Santiago]"),
+                          "brightness": pd.Series(dtype="float64")})
+    try:
+        url = getattr(settings, "INFLUX_URL", None) or os.environ["INFLUX_URL"]
+        token = getattr(settings, "INFLUX_TOKEN", None) or os.environ["INFLUX_TOKEN"]
+        org = getattr(settings, "INFLUX_ORG", None) or os.getenv("INFLUX_ORG", "iluminaconciencia")
+        start = pd.to_datetime(first_update, utc=True).isoformat()
+        # Flux excluye el límite superior; incluir el último instante.
+        stop = (pd.to_datetime(last_update, utc=True) + pd.Timedelta(microseconds=1)).isoformat()
+        query = f'''
+from(bucket: "iluminaconciencia-luna")
+  |> range(start: time(v: "{start}"), stop: time(v: "{stop}"))
+  |> filter(fn: (r) => r._measurement == "mqtt_consumer")
+  |> filter(fn: (r) => r._field == "brightness")
+  |> keep(columns: ["_time", "_value"])
+  |> group()
+  |> sort(columns: ["_time"])
+'''
+        with InfluxDBClient(url=url, token=token, org=org, timeout=10000) as client:
+            tables = client.query_api().query(query=query, org=org)
+            rows = [(record.get_time(), record.get_value())
+                    for table in tables for record in table.records]
+        if not rows:
+            return empty
+        moon = pd.DataFrame(rows, columns=["record_time", "brightness"])
+        moon["record_time"] = pd.to_datetime(moon["record_time"], utc=True).dt.tz_convert("America/Santiago")
+        moon["brightness"] = pd.to_numeric(moon["brightness"], errors="coerce")
+        return moon.dropna().sort_values("record_time")
+    except Exception:
+        logger.exception("No fue posible consultar el brillo lunar en InfluxDB")
+        return empty
+
 
 class tessw_view_set(viewsets.ReadOnlyModelViewSet):
 
@@ -170,16 +212,12 @@ def tessw(request, id):
         first_update=LastNightTessW.objects.filter(tess=tessw).order_by('record_time').first().record_time
         last_update=LastNightTessW.objects.filter(tess=tessw).order_by('record_time').last().record_time
         df_cont_lum_last_night = pd.DataFrame(list(LastNightTessW.objects.filter(tess=tessw).order_by('record_time').values('record_time','magnitude','weather')))
-        moon=pd.DataFrame(list(Moon.objects.filter(timestamp__gte=first_update,timestamp__lte=last_update).values('timestamp','brightness').order_by('timestamp')))
-        moon.rename(columns={'timestamp': 'record_time'}, inplace=True)
-        moon['record_time'] = moon['record_time'].dt.tz_convert(new_timezone)
-        moon['record_time_srt']=moon['record_time'].dt.strftime('%Y-%m-%d %H:%M')
-        df_cont_lum_last_night['record_time'] = df_cont_lum_last_night['record_time'].dt.tz_convert(new_timezone)
-        df_cont_lum_last_night['record_time_srt']=df_cont_lum_last_night['record_time'].dt.strftime('%Y-%m-%d %H:%M')
-        df_cont_lum_last_night = pd.merge(df_cont_lum_last_night,moon,on='record_time_srt',how='inner')
+        moon_last_night = get_moon_data(first_update, last_update)
+        df_cont_lum_last_night["record_time_x"] = pd.to_datetime(df_cont_lum_last_night["record_time"], utc=True).dt.tz_convert(new_timezone)
     else:
         last_update=''
         df_cont_lum_last_night = pd.DataFrame({'record_time_x' : [],'magnitude' : [],'weather' : [],'brightness':[]})
+        moon_last_night = pd.DataFrame(columns=["record_time", "brightness"])
 
     #Dibujo de gráficos de lineas
 
@@ -194,7 +232,7 @@ def tessw(request, id):
                 title="Magnitud Fotometro desde 18:00 hrs del día anterior a 08:00 hrs del día actual")
 
     # Agregar un gráfico de líneas para Variable 2 en el segundo eje Y
-    fig_last_night_magnitude.add_trace(go.Scatter(x=df_cont_lum_last_night['record_time_x'], y=df_cont_lum_last_night['brightness'], name='Ciclo lunar', yaxis='y2',marker_color='rgba(213, 169, 64, 1)'))
+    fig_last_night_magnitude.add_trace(go.Scatter(x=moon_last_night['record_time'], y=moon_last_night['brightness'], mode='lines', connectgaps=False, name='Ciclo lunar', yaxis='y2',marker_color='rgba(213, 169, 64, 1)'))
 
     # Configurar los ejes Y
     fig_last_night_magnitude.update_layout(
@@ -213,15 +251,11 @@ def tessw(request, id):
         first_update=LastWeekTessW.objects.filter(tess=tessw).order_by('record_time').first().record_time
         last_update=LastWeekTessW.objects.filter(tess=tessw).order_by('record_time').last().record_time
         df_cont_lum_last_week = pd.DataFrame(list(LastWeekTessW.objects.filter(tess=tessw).order_by('record_time').values('record_time','magnitude','weather')))
-        moon=pd.DataFrame(list(Moon.objects.filter(timestamp__gte=first_update,timestamp__lte=last_update).values('timestamp','brightness').order_by('timestamp')))
-        moon.rename(columns={'timestamp': 'record_time'}, inplace=True)
-        moon['record_time'] = moon['record_time'].dt.tz_convert(new_timezone)
-        moon['record_time_srt']=moon['record_time'].dt.strftime('%Y-%m-%d %H:%M')
-        df_cont_lum_last_week['record_time'] = df_cont_lum_last_week['record_time'].dt.tz_convert(new_timezone)
-        df_cont_lum_last_week['record_time_srt']=df_cont_lum_last_week['record_time'].dt.strftime('%Y-%m-%d %H:%M')
-        df_cont_lum_last_week = pd.merge(df_cont_lum_last_week,moon,on='record_time_srt',how='inner')
+        moon_last_week = get_moon_data(first_update, last_update)
+        df_cont_lum_last_week["record_time_x"] = pd.to_datetime(df_cont_lum_last_week["record_time"], utc=True).dt.tz_convert(new_timezone)
     else:
         df_cont_lum_last_week = pd.DataFrame({'record_time_x':[],'magnitude' : [],'weather' : [],'brightness' : []})
+        moon_last_week = pd.DataFrame(columns=["record_time", "brightness"])
     
     #Dibujo de gráficos de lineas
 
@@ -236,7 +270,7 @@ def tessw(request, id):
                 title="Magnitud del Fotómetro en los ultimos 7 días")
 
     # Agregar un gráfico de líneas para Variable 2 en el segundo eje Y
-    fig_last_week_magnitud.add_trace(go.Scatter(x=df_cont_lum_last_week['record_time_x'], y=df_cont_lum_last_week['brightness'], name='Ciclo lunar', yaxis='y2',marker_color='rgba(213, 169, 64, 1)'))
+    fig_last_week_magnitud.add_trace(go.Scatter(x=moon_last_week['record_time'], y=moon_last_week['brightness'], mode='lines', connectgaps=False, name='Ciclo lunar', yaxis='y2',marker_color='rgba(213, 169, 64, 1)'))
 
     # Configurar los ejes Y
     fig_last_week_magnitud.update_layout(
@@ -254,15 +288,11 @@ def tessw(request, id):
         first_update=LastMonthTessW.objects.filter(tess=tessw).order_by('record_time').first().record_time
         last_update=LastMonthTessW.objects.filter(tess=tessw).order_by('record_time').last().record_time
         df_cont_lum_last_month = pd.DataFrame(list(LastMonthTessW.objects.filter(tess=tessw).order_by('record_time').values('record_time','magnitude','weather')))
-        moon=pd.DataFrame(list(Moon.objects.filter(timestamp__gte=first_update,timestamp__lte=last_update).values('timestamp','brightness').order_by('timestamp')))
-        moon.rename(columns={'timestamp': 'record_time'}, inplace=True)
-        moon['record_time'] = moon['record_time'].dt.tz_convert(new_timezone)
-        moon['record_time_srt']=moon['record_time'].dt.strftime('%Y-%m-%d %H:%M')
-        df_cont_lum_last_month['record_time'] = df_cont_lum_last_month['record_time'].dt.tz_convert(new_timezone)
-        df_cont_lum_last_month['record_time_srt']=df_cont_lum_last_month['record_time'].dt.strftime('%Y-%m-%d %H:%M')
-        df_cont_lum_last_month = pd.merge(df_cont_lum_last_month,moon,on='record_time_srt',how='inner')
+        moon_last_month = get_moon_data(first_update, last_update)
+        df_cont_lum_last_month["record_time_x"] = pd.to_datetime(df_cont_lum_last_month["record_time"], utc=True).dt.tz_convert(new_timezone)
     else:
         df_cont_lum_last_month = pd.DataFrame({'record_time_x':[],'magnitude' : [],'weather' : [],'brightness' : []})
+        moon_last_month = pd.DataFrame(columns=["record_time", "brightness"])
 
     #Dibujo de gráficos de lineas
 
@@ -277,7 +307,7 @@ def tessw(request, id):
                 title="Magnitud del Fotómetro en los ultimos 30 días")
 
     # Agregar un gráfico de líneas para Variable 2 en el segundo eje Y
-    fig_last_month_magnitud.add_trace(go.Scatter(x=df_cont_lum_last_month['record_time_x'], y=df_cont_lum_last_month['brightness'], name='Ciclo lunar', yaxis='y2',marker_color='rgba(213, 169, 64, 1)'))
+    fig_last_month_magnitud.add_trace(go.Scatter(x=moon_last_month['record_time'], y=moon_last_month['brightness'], mode='lines', connectgaps=False, name='Ciclo lunar', yaxis='y2',marker_color='rgba(213, 169, 64, 1)'))
 
     # Configurar los ejes Y
     fig_last_month_magnitud.update_layout(
@@ -307,16 +337,12 @@ def tess4c(request, id):
         first_update=LastNightTess4C.objects.filter(tess=tess4c).order_by('record_time').first().record_time
         last_update=LastNightTess4C.objects.filter(tess=tess4c).order_by('record_time').last().record_time
         df_cont_lum_last_night = pd.DataFrame(list(LastNightTess4C.objects.filter(tess=tess4c).order_by('record_time').values('record_time','magnitude','weather')))
-        moon=pd.DataFrame(list(Moon.objects.filter(timestamp__gte=first_update,timestamp__lte=last_update).values('timestamp','brightness').order_by('timestamp')))
-        moon.rename(columns={'timestamp': 'record_time'}, inplace=True)
-        moon['record_time'] = moon['record_time'].dt.tz_convert(new_timezone)
-        moon['record_time_srt']=moon['record_time'].dt.strftime('%Y-%m-%d %H:%M')
-        df_cont_lum_last_night['record_time'] = df_cont_lum_last_night['record_time'].dt.tz_convert(new_timezone)
-        df_cont_lum_last_night['record_time_srt']=df_cont_lum_last_night['record_time'].dt.strftime('%Y-%m-%d %H:%M')
-        df_cont_lum_last_night = pd.merge(df_cont_lum_last_night,moon,on='record_time_srt',how='inner')
+        moon_last_night = get_moon_data(first_update, last_update)
+        df_cont_lum_last_night["record_time_x"] = pd.to_datetime(df_cont_lum_last_night["record_time"], utc=True).dt.tz_convert(new_timezone)
     else:
         last_update=''
         df_cont_lum_last_night = pd.DataFrame({'record_time_x' : [],'magnitude' : [],'weather' : [],'brightness':[]})
+        moon_last_night = pd.DataFrame(columns=["record_time", "brightness"])
 
     #Dibujo de gráficos de lineas
 
@@ -331,7 +357,7 @@ def tess4c(request, id):
                 title="Magnitud Fotometro desde 18:00 hrs del día anterior a 08:00 hrs del día actual")
 
     # Agregar un gráfico de líneas para Variable 2 en el segundo eje Y
-    fig_last_night_magnitude.add_trace(go.Scatter(x=df_cont_lum_last_night['record_time_x'], y=df_cont_lum_last_night['brightness'], name='Ciclo lunar', yaxis='y2',marker_color='rgba(213, 169, 64, 1)'))
+    fig_last_night_magnitude.add_trace(go.Scatter(x=moon_last_night['record_time'], y=moon_last_night['brightness'], mode='lines', connectgaps=False, name='Ciclo lunar', yaxis='y2',marker_color='rgba(213, 169, 64, 1)'))
 
     # Configurar los ejes Y
     fig_last_night_magnitude.update_layout(
@@ -350,15 +376,11 @@ def tess4c(request, id):
         first_update=LastWeekTess4C.objects.filter(tess=tess4c).order_by('record_time').first().record_time
         last_update=LastWeekTess4C.objects.filter(tess=tess4c).order_by('record_time').last().record_time
         df_cont_lum_last_week = pd.DataFrame(list(LastWeekTess4C.objects.filter(tess=tess4c).order_by('record_time').values('record_time','magnitude','weather')))
-        moon=pd.DataFrame(list(Moon.objects.filter(timestamp__gte=first_update,timestamp__lte=last_update).values('timestamp','brightness').order_by('timestamp')))
-        moon.rename(columns={'timestamp': 'record_time'}, inplace=True)
-        moon['record_time'] = moon['record_time'].dt.tz_convert(new_timezone)
-        moon['record_time_srt']=moon['record_time'].dt.strftime('%Y-%m-%d %H:%M')
-        df_cont_lum_last_week['record_time'] = df_cont_lum_last_week['record_time'].dt.tz_convert(new_timezone)
-        df_cont_lum_last_week['record_time_srt']=df_cont_lum_last_week['record_time'].dt.strftime('%Y-%m-%d %H:%M')
-        df_cont_lum_last_week = pd.merge(df_cont_lum_last_week,moon,on='record_time_srt',how='inner')
+        moon_last_week = get_moon_data(first_update, last_update)
+        df_cont_lum_last_week["record_time_x"] = pd.to_datetime(df_cont_lum_last_week["record_time"], utc=True).dt.tz_convert(new_timezone)
     else:
         df_cont_lum_last_week = pd.DataFrame({'record_time_x':[],'magnitude' : [],'weather' : [],'brightness' : []})
+        moon_last_week = pd.DataFrame(columns=["record_time", "brightness"])
     
     #Dibujo de gráficos de lineas
 
@@ -373,7 +395,7 @@ def tess4c(request, id):
                 title="Magnitud del Fotómetro en los ultimos 7 días")
 
     # Agregar un gráfico de líneas para Variable 2 en el segundo eje Y
-    fig_last_week_magnitud.add_trace(go.Scatter(x=df_cont_lum_last_week['record_time_x'], y=df_cont_lum_last_week['brightness'], name='Ciclo lunar', yaxis='y2',marker_color='rgba(213, 169, 64, 1)'))
+    fig_last_week_magnitud.add_trace(go.Scatter(x=moon_last_week['record_time'], y=moon_last_week['brightness'], mode='lines', connectgaps=False, name='Ciclo lunar', yaxis='y2',marker_color='rgba(213, 169, 64, 1)'))
 
     # Configurar los ejes Y
     fig_last_week_magnitud.update_layout(
@@ -393,15 +415,11 @@ def tess4c(request, id):
         first_update=LastMonthTess4C.objects.filter(tess=tess4c).order_by('record_time').first().record_time
         last_update=LastMonthTess4C.objects.filter(tess=tess4c).order_by('record_time').last().record_time
         df_cont_lum_last_month = pd.DataFrame(list(LastMonthTess4C.objects.filter(tess=tess4c).order_by('record_time').values('record_time','magnitude','weather')))
-        moon=pd.DataFrame(list(Moon.objects.filter(timestamp__gte=first_update,timestamp__lte=last_update).values('timestamp','brightness').order_by('timestamp')))
-        moon.rename(columns={'timestamp': 'record_time'}, inplace=True)
-        moon['record_time'] = moon['record_time'].dt.tz_convert(new_timezone)
-        moon['record_time_srt']=moon['record_time'].dt.strftime('%Y-%m-%d %H:%M')
-        df_cont_lum_last_month['record_time'] = df_cont_lum_last_month['record_time'].dt.tz_convert(new_timezone)
-        df_cont_lum_last_month['record_time_srt']=df_cont_lum_last_month['record_time'].dt.strftime('%Y-%m-%d %H:%M')
-        df_cont_lum_last_month = pd.merge(df_cont_lum_last_month,moon,on='record_time_srt',how='inner')
+        moon_last_month = get_moon_data(first_update, last_update)
+        df_cont_lum_last_month["record_time_x"] = pd.to_datetime(df_cont_lum_last_month["record_time"], utc=True).dt.tz_convert(new_timezone)
     else:
         df_cont_lum_last_month = pd.DataFrame({'record_time_x':[],'magnitude' : [],'weather' : [],'brightness' : []})
+        moon_last_month = pd.DataFrame(columns=["record_time", "brightness"])
     
     #Dibujo de gráficos de lineas
 
@@ -416,7 +434,7 @@ def tess4c(request, id):
                 title="Magnitud del Fotómetro en los ultimos 30 días")
 
     # Agregar un gráfico de líneas para Variable 2 en el segundo eje Y
-    fig_last_month_magnitud.add_trace(go.Scatter(x=df_cont_lum_last_month['record_time_x'], y=df_cont_lum_last_month['brightness'], name='Ciclo lunar', yaxis='y2',marker_color='rgba(213, 169, 64, 1)'))
+    fig_last_month_magnitud.add_trace(go.Scatter(x=moon_last_month['record_time'], y=moon_last_month['brightness'], mode='lines', connectgaps=False, name='Ciclo lunar', yaxis='y2',marker_color='rgba(213, 169, 64, 1)'))
 
     # Configurar los ejes Y
     fig_last_month_magnitud.update_layout(

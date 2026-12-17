@@ -180,7 +180,7 @@ class ReportsProcessing:
 
         for instrument in instruments:    
             device_type=instrument.device_type
-            if device_type=='1':
+            if device_type=='1' or device_type==1:
                 mag='mag'
             else:
                 mag='F1_mag'
